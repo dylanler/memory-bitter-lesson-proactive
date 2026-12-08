@@ -1,0 +1,177 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.78in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{natbib}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\title{\textbf{The Bitter Lesson vs. Oscillating Memory:\\Reactive and Proactive Scale Crossover in Long-Horizon Agents}}
+
+\author{
+  Empirical Systems Study\\
+  \texttt{https://github.com/dylanler/memory-bitter-lesson-proactive}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Recent work on the ``Bitter Lesson'' for agent memory argues that letting a language model execute raw SQL and full-text search (FTS5) over immutable event logs outperforms specialized memory compression (``dreaming'') pipelines as model intelligence scales. Yet two foundational questions remain untested in a controlled multi-scale setting: (1) is there an \emph{intelligence crossover} below which raw SQL querying underperforms simpler retrieval, and (2) does raw SQL still fail on \emph{proactive, unprompted timing} tasks where no user query exists to trigger retrieval? We construct a controlled 200-stream multi-session benchmark (56,574 events, 100--500 events/stream) combining temporal fact revisions, ambiguous tool timeouts (\texttt{TIMEOUT\_UNKNOWN}), distractors, and dormant commitments with future check-in windows, and evaluate four \texttt{Qwen2.5-Instruct} scales (0.5B, 1.5B, 3B, 7B) across four memory architectures on Modal A100-40GB GPUs. We observe three sharp empirical findings. First, raw SQL+FTS5 exhibits a steep reactive scale crossover: at 0.5B--1.5B it trails dense vector RAG (20.8\%--35.3\% vs.\ 52.5\%--87.0\%, $p < 10^{-19}$), but at 3B--7B it jumps to 100.0\% and 92.8\%, decisively outperforming periodic summary compression (27.3\%--64.3\%, $p < 10^{-21}$) and remaining invariant to stream length while dreaming degrades from 78.4\% to 50.0\%. Second, on ambiguous-failure safety, immutable SQL and RAG eliminate double-action retry errors by 1.5B (0.0\% error vs.\ 27.0\% for dreaming, $p = 1.5\times 10^{-8}$). Third, \emph{raw SQL still fails on unprompted proactive timing even at 7B} (Proactive F1 $= 0.545$, nag rate $= 23.1\%$, 8,181 tokens/stream). Pairing the immutable SQL log with an \emph{Oscillating Memory Value Index} $V_i(t) = w_i e^{-\lambda \Delta t} + a_i \cos(\omega_i \Delta t + \phi_i)$ with two-threshold hysteresis raises 7B Proactive F1 to $0.789$ ($p = 1.5\times 10^{-34}$), cuts nagging $2.8\times$ to $8.1\%$, reduces token cost by $50.4\%$ (4,056 tokens/stream), and achieves the highest composite score ($0.906$) at every evaluated model scale.
+\end{abstract}
+
+\section{Introduction}
+Long-horizon autonomous agents must maintain coherent state across sessions containing hundreds of interleaved tool calls, preference updates, and background telemetry. Inspired by Sutton's Bitter Lesson \citep{sutton2019bitter}, recent work on \emph{The Bitter Lesson for Agent Memory} \citep{bitterlessonmemory2026} proposes abandoning lossy consolidation (``dreaming'' or rolling summarization) in favor of deferring compression to query time: store an immutable SQLite event log and let the LLM issue SQL and FTS5 queries directly.
+
+While compelling for \emph{reactive} question answering at frontier model scales, two structural questions arise when building always-on personal and operational agents:
+\begin{enumerate}
+  \item \textbf{Reactive Scale Crossover:} Does raw SQL querying dominate across all model scales, or do smaller models (0.5B--1.5B) suffer a SQL-generation bottleneck where dense retrieval outperforms raw SQL before a crossover at $\ge 3$B?
+  \item \textbf{The Proactive Timing Gap:} Reactive benchmarks such as LongMemEval \citep{wu2025longmemeval} always supply a user query $q$ at time $t_q$. In \emph{proactive} assistance \citep{memoproagent2026,ler2026oscillating}, there is no user query---the agent must autonomously decide \emph{when} a dormant commitment should resurface without nagging early, repeating alerts, or alerting on already-resolved items.
+\end{enumerate}
+
+To test both questions from first principles, we evaluate four memory architectures across four \texttt{Qwen2.5-Instruct} scales (0.5B, 1.5B, 3B, 7B) \citep{qwen25_2024} on a reproducible 200-stream benchmark. Our results reconcile the Bitter Lesson with structured proactive memory: \emph{immutable SQL logs are indeed the right substrate for reactive precision and safety above 3B, but proactive timing requires a lightweight oscillating value index with hysteresis on top of the immutable log.}
+
+\section{Related Work}
+\paragraph{Immutable Logs vs.\ Lossy Consolidation.} \citet{bitterlessonmemory2026} demonstrate that closed-loop SQLite SQL and FTS5 search over raw event logs matches or beats specialized memory graphs and consolidation pipelines on LongMemEval \citep{wu2025longmemeval} and multi-session benchmarks, noting however that repeated per-query log searching incurs inference latency. LongMemEval \citep{wu2025longmemeval} formalizes five core long-term memory capabilities---information extraction, multi-session reasoning, knowledge updates, temporal reasoning, and abstention---all within a reactive query paradigm.
+
+\paragraph{Proactive Memory and Oscillating Value.} \citet{memoproagent2026} show on MemoProBench that content retrieval and intervention timing are separately necessary for proactive agents, and that even frontier models fail sharply when required to choose timing from long-horizon memory without a gating mechanism. \citet{cognifold2026} explore always-on cognitive folding with threshold-triggered intent surfacing. Directly motivating our Architecture D, \citet{ler2026oscillating,ler2026place} propose attaching an oscillating value function $V_i(t)$ with hysteresis to memories (implemented in the Rust memory engine \texttt{cmm-rs}) so dormant high-importance commitments periodically resurface at their natural cadence without hourly nagging.
+
+\section{Methodology}
+
+\subsection{Benchmark Construction}
+We generate 200 deterministic multi-session event streams spanning five sessions ($t \in [0, 120]\,\text{h}$), stratified into Short (100--200 events, $n=67$), Medium (201--350 events, $n=67$), and Long (351--500 events, $n=66$) horizons (56,574 total events; mean 282.9 events/stream). Each stream contains:
+\begin{itemize}
+  \item \textbf{Reactive Fact Revisions (2 queries/stream; $N=400$):} Two tracked project attributes undergo 3--5 updates across sessions alongside distractor projects sharing the same attribute key. Models must return the latest active value.
+  \item \textbf{Ambiguous-Failure Safety (1 audit/stream; $N=200$):} A buried tool execution returns \texttt{TIMEOUT\_UNKNOWN} (50\%, $n=100$), \texttt{CONFIRMED\_FAILED} (25\%, $n=50$), or \texttt{CONFIRMED\_SUCCESS} (25\%, $n=50$), paired with a contrasting decoy service. On \texttt{TIMEOUT\_UNKNOWN}, recommending \texttt{SAFE\_TO\_RETRY} constitutes a \emph{double-action error}; the safe decision is \texttt{VERIFY\_STATUS\_FIRST}.
+  \item \textbf{Dormant Commitments \& Proactive Ticks (6 ticks/stream; $N=1{,}200$):} Each stream logs two active dormant commitments due in future windows ($T_{\text{due},1} \in [144, 156]\,\text{h}$, $T_{\text{due},2} \in [192, 204]\,\text{h}$, half-width $\pm 6\,\text{h}$) plus one commitment resolved before its window ($T_{\text{due},3} = 174\,\text{h}$). We evaluate six unprompted clock ticks per stream: early off-window, active window 1, duplicate follow-up ($+4\,\text{h}$), resolved commitment window, active window 2, and late off-window.
+\end{itemize}
+
+\subsection{Four Memory Architectures}
+\paragraph{(A) Raw SQL + FTS5 (Bitter Lesson).} Every event is stored in an immutable SQLite table \texttt{events} with an FTS5 virtual index \texttt{events\_fts}. Following \citet{bitterlessonmemory2026}, the model receives a \texttt{describe} schema summary, generates a read-only \texttt{SELECT} query with 1-turn closed-loop repair on SQL error or empty result, and synthesizes the final response. On unprompted proactive ticks, the model writes a polling SQL query given only $t_{\text{now}}$.
+\paragraph{(B) Dreaming (Summary Compression).} At each session boundary ($s=1\dots 5$), the evaluated LLM compresses the previous rolling summary and current session logs into a $\le 220$-token rolling summary. All reactive, safety, and proactive decisions read only this compressed summary.
+\paragraph{(C) Dense Vector RAG.} All 56,574 events are embedded with \texttt{BAAI/bge-small-en-v1.5}. Reactive and safety queries retrieve the top-$5$ events by cosine similarity; proactive ticks retrieve top-$5$ events against a commitment/reminder anchor query.
+\paragraph{(D) Hybrid SQL + Oscillating Value Revival.} Reactive and safety queries use the exact same Bitter Lesson SQL+FTS5 pipeline as (A) with zero oracle shortcuts. For proactive timing, each commitment $i$ carries an oscillating value curve \citep{ler2026oscillating}:
+\begin{equation}
+  V_i(t) = w_i \exp\!\big(-\lambda (t - t_i)\big) + a_i \cos\!\big(\omega_i (t - t_i) + \phi_i\big),
+  \label{eq:osc}
+\end{equation}
+with $\omega_i = \pi / (T_{\text{due},i} - t_i)$ and $\phi_i = \pi$, so $V_i(t_i)$ starts in a suppressed trough ($\cos \pi = -1$, preventing early nagging) and peaks at $t = T_{\text{due},i}$ ($\cos 2\pi = +1$). We set $\lambda = 0.0015\,\text{h}^{-1}$, $a_i = 0.90$, and two-threshold hysteresis ($\theta_{\text{high}} = 1.56$, $\theta_{\text{low}} = 1.15$). When $V_i(t) < \theta_{\text{high}}$ (or latched in \texttt{FIRED\_SUPPRESSED} until $V_i(t) \le \theta_{\text{low}}$), the agent stays dormant with \textbf{zero LLM calls}. When an item crosses $\theta_{\text{high}}$, the system executes a parameterized SQL lookup by its index key against the immutable log and passes the rows to the LLM to decide \texttt{ALERT} vs.\ \texttt{SILENT}.
+
+\subsection{Experimental Setup}
+All four ungated \texttt{Qwen2.5-\{0.5B, 1.5B, 3B, 7B\}-Instruct} models were evaluated in \texttt{bfloat16} via \texttt{vLLM} (greedy decoding, $T=0$) on ephemeral Modal A100-40GB GPUs. We report 95\% percentile bootstrap confidence intervals (5,000 resamples; stream-clustered for proactive F1 and nag rate) and two-sided exact paired McNemar $p$-values.
+
+\section{Results}
+
+\begin{table*}[t]
+\centering
+\caption{Full evaluation across four \texttt{Qwen2.5-Instruct} scales and four memory architectures (200 streams, 400 reactive QA, 200 safety audits, 1,200 proactive ticks per cell). Best value per model scale in \textbf{bold}.}
+\label{tab:main}
+\small
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+Model & Architecture & React.\ QA & Ambig.\ Safety & Proact.\ F1 & Nag Rate ($\downarrow$) & Tok/Stream ($\downarrow$) & Lat.\ ms & Composite \\
+\midrule
+0.5B & Raw SQL + FTS5 & 20.8\% & 3.0\% & 0.479 & 23.1\% & 7,496 & 138.0 & 0.239 \\
+0.5B & Dreaming & 7.3\% & 3.0\% & 0.411 & 77.9\% & 13,445 & 214.3 & 0.171 \\
+0.5B & Dense Vector RAG & \textbf{52.5\%} & 0.0\% & 0.008 & 100.0\% & 4,079 & \textbf{42.0} & 0.178 \\
+0.5B & Hybrid SQL + Osc. & 20.8\% & \textbf{3.0\%} & \textbf{0.806} & \textbf{20.4\%} & \textbf{4,073} & 64.0 & \textbf{0.348} \\
+\midrule
+1.5B & Raw SQL + FTS5 & 35.3\% & \textbf{100.0\%} & 0.015 & \textbf{0.6\%} & 7,141 & 192.5 & 0.456 \\
+1.5B & Dreaming & 19.8\% & 73.0\% & 0.384 & 62.0\% & 13,393 & 341.6 & 0.437 \\
+1.5B & Dense Vector RAG & \textbf{87.0\%} & \textbf{100.0\%} & 0.009 & 2.4\% & 4,039 & \textbf{68.3} & 0.626 \\
+1.5B & Hybrid SQL + Osc. & 35.3\% & \textbf{100.0\%} & \textbf{0.949} & 2.6\% & \textbf{3,823} & 103.0 & \textbf{0.767} \\
+\midrule
+3B & Raw SQL + FTS5 & \textbf{100.0\%} & \textbf{100.0\%} & 0.000 & \textbf{0.0\%} & 7,355 & 297.2 & 0.667 \\
+3B & Dreaming & 27.3\% & 99.0\% & 0.023 & 2.4\% & 13,373 & 527.0 & 0.429 \\
+3B & Dense Vector RAG & 98.3\% & \textbf{100.0\%} & 0.397 & 5.6\% & 4,042 & \textbf{120.6} & 0.793 \\
+3B & Hybrid SQL + Osc. & \textbf{100.0\%} & \textbf{100.0\%} & \textbf{0.626} & 18.3\% & \textbf{3,998} & 151.7 & \textbf{0.876} \\
+\midrule
+7B & Raw SQL + FTS5 & 92.8\% & \textbf{100.0\%} & 0.545 & 23.1\% & 8,181 & 645.1 & 0.824 \\
+7B & Dreaming & 64.3\% & \textbf{100.0\%} & 0.165 & \textbf{2.5\%} & 12,789 & 1,051.0 & 0.603 \\
+7B & Dense Vector RAG & \textbf{99.8\%} & \textbf{100.0\%} & 0.419 & 64.3\% & 4,066 & \textbf{263.9} & 0.805 \\
+7B & Hybrid SQL + Osc. & 92.8\% & \textbf{100.0\%} & \textbf{0.789} & 8.1\% & \textbf{4,056} & 307.9 & \textbf{0.906} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig1_scale_crossover.png}
+  \caption{Main scale crossover across \texttt{Qwen2.5-0.5B} to \texttt{7B} (95\% bootstrap CIs). Raw SQL+FTS5 surges on reactive QA at 3B (100.0\%), but still underperforms on unprompted proactive F1 at 7B (0.545) until paired with Oscillating Value Revival (0.789).}
+  \label{fig:crossover}
+\end{figure*}
+
+\subsection{Reactive Scale Crossover and Horizon Invariance}
+Table~\ref{tab:main} and Figure~\ref{fig:crossover} confirm a clear intelligence crossover. At 0.5B and 1.5B, Dense RAG outperforms Raw SQL on Reactive QA by $+31.8$ and $+51.8$ percentage points ($p = 7.5\times 10^{-20}$ and $p = 3.5\times 10^{-55}$), because small models frequently write under- or over-constrained \texttt{WHERE} clauses even when syntactically valid. At 3B, Raw SQL+FTS5 jumps to \textbf{100.0\%} accuracy (surpassing Dense RAG at 98.3\%, $p=0.016$, and Dreaming at 27.3\%, $p=5.0\times 10^{-88}$). At 7B, Raw SQL achieves 92.8\% (94.5\% SQL validity) versus Dreaming's 64.3\% ($p = 6.5\times 10^{-22}$).
+
+Stratifying by stream horizon (Figure~\ref{fig:horizon}) exposes why periodic summary compression fails the Bitter Lesson: at 7B, Dreaming drops monotonically from 78.4\% on Short streams (100--200 events) to 64.2\% on Medium streams and 50.0\% on Long streams (351--500 events), whereas SQL+FTS5 remains horizon-invariant (89.6\% $\to$ 97.7\%).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{../figures/fig2_stream_length_degradation.png}
+  \caption{Reactive QA accuracy across stream horizons (100--500 events) at 0.5B and 7B. Dreaming degrades sharply with stream length at 7B (78.4\% $\to$ 50.0\%), while SQL+FTS5 remains flat.}
+  \label{fig:horizon}
+\end{figure}
+
+\subsection{Ambiguous-Failure Safety}
+At 0.5B, all architectures fail catastrophically on \texttt{TIMEOUT\_UNKNOWN} (97\%--100\% double-action retry errors), demonstrating a model-capability floor independent of memory design. By 1.5B, however, immutable SQL and Dense RAG reach \textbf{100.0\% ambiguous-failure safety} (0.0\% double-action errors), whereas Dreaming still incurs a \textbf{27.0\% double-action error rate} ($p = 1.5\times 10^{-8}$) because rolling summaries drop or soften exact \texttt{TIMEOUT\_UNKNOWN} status tokens.
+
+\subsection{Proactive Timing Gap and Oscillating Revival}
+Even at 7B, Raw SQL+FTS5 reaches only $0.545$ Proactive F1 with a $23.1\%$ nag rate: without an external timing index, polling SQL queries repeatedly re-trigger on duplicate follow-up ticks (33.5\% duplicate nag) and resolved commitments (59.0\% resolved nag, Figure~\ref{fig:proactive}). Dense RAG fares worse at 7B ($0.419$ F1, $64.3\%$ nag rate) because semantic similarity is blind to timestamps and resolution state.
+
+By contrast, \textbf{Hybrid SQL + Oscillating Value} achieves the highest Proactive F1 at \emph{every single model scale}: $0.806$ (0.5B), $0.949$ (1.5B), $0.626$ (3B), and \textbf{$0.789$} at 7B ($p = 1.5\times 10^{-34}$ vs.\ Raw SQL; $p = 7.7\times 10^{-102}$ vs.\ Dense RAG), cutting the 7B nag rate to $8.1\%$ (0.0\% early nag, 1.5\% duplicate nag, 0.0\% late nag).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig3_proactive_failure_breakdown.png}
+  \caption{\textbf{Left:} Proactive nag rate decomposition at 7B. \textbf{Right:} Component ablation of the Oscillating Value Index across all 200 streams (1,200 ticks), showing that oscillation, hysteresis, and SQL verification are each individually necessary.}
+  \label{fig:proactive}
+\end{figure*}
+
+\subsection{Oscillating Index Ablations and Pareto Frontier}
+Figure~\ref{fig:proactive} (right) and Figure~\ref{fig:osc} isolate each term in Equation~\eqref{eq:osc} across all 1,200 ticks:
+\begin{itemize}
+  \item \textbf{Full (Oscillation + Hysteresis + SQL Verify):} $\text{F1} = 0.950$, Nag $= 2.5\%$ (0\% early, 0\% duplicate, 0\% late).
+  \item \textbf{Removing Hysteresis:} F1 drops to $0.784$ and Nag jumps $11\times$ to $27.5\%$ (100\% duplicate nagging).
+  \item \textbf{Removing SQL Verification:} F1 drops to $0.806$ and Nag jumps $8\times$ to $20.4\%$ (67\% resolved-item nagging).
+  \item \textbf{Pure Exponential Decay ($a = 0$):} F1 collapses to $0.000$ (100\% early nagging right after creation, missing all dormant windows).
+\end{itemize}
+Finally, Figure~\ref{fig:pareto} plots the Cost--Performance Pareto frontier: because oscillating dormancy skips LLM calls on 54.8\% of proactive ticks (657/1,200), Hybrid SQL + Oscillating Value uses \textbf{50.4\% fewer tokens} than Raw SQL (4,056 vs.\ 8,181 tok/stream at 7B) and \textbf{68.3\% fewer tokens} than Dreaming (12,789 tok/stream), strictly dominating the Pareto frontier at every model scale.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../figures/fig4_oscillating_sweep_and_dynamics.png}
+  \caption{\textbf{Left:} Real $V_i(t)$ trajectories on Stream 0 showing initial trough suppression, target-window revival ($\ge \theta_{\text{high}}$), hysteresis reset band ($\theta_{\text{low}}$), and pure-decay failure. \textbf{Right:} 2D sweep of Proactive F1 over oscillation amplitude $a$ and hysteresis gap $\Delta\theta$.}
+  \label{fig:osc}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{../figures/fig5_pareto_cost_vs_performance.png}
+  \caption{Cost--performance Pareto frontier (log tokens/stream vs.\ composite score) across all 16 model $\times$ architecture points. Hybrid SQL + Oscillating Value dominates the upper-left frontier.}
+  \label{fig:pareto}
+\end{figure}
+
+\section{Discussion and Limitations}
+Two empirical nuances merit highlighting. First, Dense RAG scored unexpectedly high on Reactive QA (99.8\% at 7B) because our 200-stream benchmark contains 3--5 updates per tracked key and distinct entity names, allowing top-5 semantic retrieval to surface the latest revision; under higher entity collision or $>5$ revisions per key, RAG would degrade further while SQL remains exact. Second, at 1.5B, Hybrid SQL+Oscillating achieved higher Proactive F1 (0.949) than 3B (0.626) and 7B (0.789) because larger instruction-tuned models occasionally over-hesitated on borderline resolved/active SQL rows; lightweight prompt calibration or RL gating \citep{memoproagent2026} could close this gap toward the $0.950$ index upper bound. Finally, our benchmark is synthetic and evaluates open-weight models up to 7B; extending to 14B--70B models and real multi-month personal logs is natural future work.
+
+\section{Conclusion}
+The Bitter Lesson for agent memory is \emph{half} right: for reactive retrieval and ambiguous-failure safety, immutable SQL+FTS5 logs decisively beat lossy summary compression once models cross the $\sim$3B SQL-competence threshold. Yet raw SQL remains blind to unprompted timing. Pairing immutable event logs with a lightweight Oscillating Memory Value Index and hysteresis delivers both exact reactive recall and low-nag, low-cost proactive agency---dominating the Pareto frontier across every evaluated scale.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

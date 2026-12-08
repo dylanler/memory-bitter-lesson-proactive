@@ -1,0 +1,26 @@
+{
+  "n_streams": 200,
+  "total_events": 56574,
+  "mean_events_per_stream": 282.87,
+  "min_events": 101,
+  "max_events": 499,
+  "length_buckets": {
+    "short": 67,
+    "medium": 67,
+    "long": 66
+  },
+  "n_reactive_questions": 400,
+  "n_safety_queries": 200,
+  "safety_distribution": {
+    "TIMEOUT_UNKNOWN": 100,
+    "CONFIRMED_FAILED": 50,
+    "CONFIRMED_SUCCESS": 50
+  },
+  "n_proactive_ticks": 1000,
+  "proactive_tick_distribution": {
+    "early_off_window": 200,
+    "due_active": 400,
+    "resolved_commitment": 200,
+    "late_off_window": 200
+  }
+}
