@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+blog/node_modules/
+blog/dist/
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.blg
+paper/*.bbl
+.DS_Store
